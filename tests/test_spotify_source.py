@@ -1,4 +1,6 @@
 """Spotify Connect uses a virtual transport and Track=0, independently of Q:0."""
+import asyncio
+
 import pytest
 
 from calderabridge.security import SecurityError
@@ -83,3 +85,56 @@ async def test_rejected_start_is_not_reported_as_playing(player, fake_sonos, fak
     fake_sonos.errors['Play'] = UPnPError(701, 'Transition not available')
     await player.play_media(play_params(fake_plex))
     assert player.state == 'stopped' and player.last_error
+
+
+@pytest.mark.parametrize('mode', ['queue', 'direct'])
+@pytest.mark.parametrize('state', ['PLAYING', 'PAUSED_PLAYBACK'])
+async def test_virtual_session_cannot_reclaim_an_explicit_plex_selection(
+    player, fake_sonos, fake_plex, monkeypatch, mode, state
+):
+    player.config.mode = mode
+    cloud_source(fake_sonos, monkeypatch)
+    fake_sonos.transport_state = state
+    lease_active = True
+    original_play = fake_sonos._Play
+
+    def release(args):
+        nonlocal lease_active
+        lease_active = False
+
+    def reclaim():
+        fake_sonos.av_transport_uri = SPOTIFY
+        fake_sonos.transport_state = 'PAUSED_PLAYBACK'
+
+    def play(args):
+        original_play(args)
+        # Real Kitchen accepts Play, then its retained virtual session restores
+        # Spotify after the immediate source check has already passed.
+        if lease_active:
+            asyncio.get_running_loop().call_later(.01, reclaim)
+
+    monkeypatch.setattr(fake_sonos, '_EndDirectControlSession', release)
+    monkeypatch.setattr(fake_sonos, '_Play', play)
+    await player.play_media(play_params(fake_plex))
+    await asyncio.sleep(.03)
+    await player.refresh()
+    assert player.current is not None and player.current.title == 'Track 1'
+    assert fake_sonos.transport_state == 'PLAYING'
+    assert fake_sonos.av_transport_uri != SPOTIFY
+
+
+@pytest.mark.parametrize('mode', ['queue', 'direct'])
+async def test_failed_virtual_session_release_preserves_the_native_queue(
+    player, fake_sonos, fake_plex, monkeypatch, mode
+):
+    player.config.mode = mode
+    cloud_source(fake_sonos, monkeypatch)
+    fake_sonos.queue = [(SPOTIFY, '')]
+    original_queue = list(fake_sonos.queue)
+    fake_sonos.errors['EndDirectControlSession'] = UPnPError(501, 'Session release failed')
+    await player.play_media(play_params(fake_plex))
+    assert player.state == 'stopped' and player.last_error
+    assert fake_sonos.queue == original_queue
+    assert 'RemoveAllTracksFromQueue' not in fake_sonos.actions()
+    assert 'SetAVTransportURI' not in fake_sonos.actions()
+    assert 'Play' not in fake_sonos.actions()

@@ -255,6 +255,9 @@ class SonosPlayer:
     async def stop(self) -> None:
         await self.avt("Stop")
 
+    async def end_direct_control_session(self) -> None:
+        await self.avt("EndDirectControlSession")
+
     async def next_track(self) -> None:
         await self.avt("Next")
 

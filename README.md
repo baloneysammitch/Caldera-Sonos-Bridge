@@ -2,7 +2,7 @@
 
 Play a local Plex music library on a configured Sonos speaker from Plexamp.
 This fork of [Lewis Menzies' Caldera Sonos Bridge](https://github.com/meltface-80/Caldera-Sonos-Bridge)
-keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.13**.
+keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.14**.
 
 This is an experimental, independently maintained fork. It is not a Plex or Sonos
 product, and a passing package scan is not a guarantee of security. Existing Sonos
@@ -70,6 +70,15 @@ a late Plex pause/stop/skip cannot operate the unrelated service. A fresh Plex
 media selection stops an active external source, selects the local queue, and
 confirms that transport selection before seeking or playing. Rejected starts
 are reported as failures instead of successful Plex playback.
+
+A fresh selection also explicitly ends an existing `x-sonos-vli:` direct-control
+session before loading audio, in queue and direct modes. Stopping Spotify alone
+does not end that session: a real Kitchen test accepted the Plex queue, played
+briefly, then restored the paused Spotify input about one second later. Calling
+Sonos `EndDirectControlSession` released it and allowed sustained Plex playback.
+The call uses the same fresh topology/address guards as other mutations. A
+failed release aborts before replacing the native queue. Ordinary cached
+transport commands never end an unrelated session.
 
 ## Configuration
 

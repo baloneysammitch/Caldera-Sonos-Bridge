@@ -447,6 +447,10 @@ class RoomPlayer:
         await coordinator.set_play_mode("NORMAL")
         media = await coordinator.get_media_info()
         source = media.get("CurrentURI", "")
+        if source.startswith("x-sonos-vli:"):
+            # Stop alone leaves a Spotify Connect lease alive. It can restore
+            # its virtual input after our queue has already started playing.
+            await coordinator.end_direct_control_session()
         if source and source != coordinator.queue_uri():
             transport = await coordinator.get_transport_info()
             if transport.get("CurrentTransportState") in {"PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"}:
@@ -473,6 +477,9 @@ class RoomPlayer:
 
     async def _load_direct(self, coordinator: SonosPlayer, window: list[PlexTrack]) -> None:
         """Direct mode: one track on the transport, the next one staged."""
+        media = await coordinator.get_media_info()
+        if media.get("CurrentURI", "").startswith("x-sonos-vli:"):
+            await coordinator.end_direct_control_session()
         uri, metadata = await self._track_uri(window[0])
         await coordinator.set_av_transport_uri(uri, metadata)
         self._loaded_uris = []
