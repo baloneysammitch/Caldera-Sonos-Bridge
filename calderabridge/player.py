@@ -38,6 +38,13 @@ LOGGER = logging.getLogger(__name__)
 QUEUE_WINDOW = 12
 QUEUE_REFILL_AT = 6
 
+# Sonos acknowledges ending a virtual session before its cleanup has settled.
+# These waits apply only when an explicit selection leaves a virtual input.
+VIRTUAL_RELEASE_QUIET_SECONDS = 3.0
+VIRTUAL_RELEASE_TIMEOUT_SECONDS = 8.0
+VIRTUAL_START_CONFIRM_SECONDS = 1.5
+VIRTUAL_POLL_SECONDS = 0.1
+
 #: What the bridge tells Plex it can be asked to do.
 CONTROLLABLE = (
     "playPause,stop,skipPrevious,skipNext,stepBack,stepForward,seekTo,volume,shuffle,repeat"
@@ -415,15 +422,18 @@ class RoomPlayer:
 
         try:
             if self.config.mode == "direct":
-                await self._load_direct(coordinator, window)
+                virtual_handoff = await self._load_direct(coordinator, window)
             else:
-                await self._load_queue(coordinator, window)
+                virtual_handoff = await self._load_queue(coordinator, window)
             if offset_ms > 0:
                 await coordinator.seek("REL_TIME", _hms(offset_ms / 1000.0))
             # A successful SOAP acknowledgement does not establish which source
             # will actually play. Never resume a retained cloud session blindly.
             await coordinator.play()
-            await self._assert_plex_source(coordinator)
+            if virtual_handoff:
+                await self._confirm_virtual_start(coordinator)
+            else:
+                await self._assert_plex_source(coordinator)
         except (UPnPError, TimeoutError) as exc:
             self._release_plex()
             self.last_error = f"Sonos would not accept the track: {exc}"
@@ -439,18 +449,54 @@ class RoomPlayer:
         self.state = STATE_PLAYING
         self._wake()
 
-    async def _load_queue(self, coordinator: SonosPlayer, window: list[PlexTrack]) -> None:
+    async def _settle_virtual_session(self, coordinator: SonosPlayer) -> None:
+        """Leave the queue untouched until the released input stays gone."""
+        await coordinator.end_direct_control_session()
+        deadline = time.monotonic() + VIRTUAL_RELEASE_TIMEOUT_SECONDS
+        quiet_since = None
+        while time.monotonic() < deadline:
+            media = await coordinator.get_media_info()
+            position = await coordinator.get_position_info()
+            virtual = any(uri.startswith("x-sonos-vli:") for uri in
+                          (media.get("CurrentURI", ""), position.get("TrackURI", "")))
+            now = time.monotonic()
+            if virtual:
+                quiet_since = None
+            elif quiet_since is None:
+                quiet_since = now
+            elif now - quiet_since >= VIRTUAL_RELEASE_QUIET_SECONDS:
+                return
+            await asyncio.sleep(VIRTUAL_POLL_SECONDS)
+        raise UPnPError(701, "The previous Sonos session did not finish releasing")
+
+    async def _confirm_virtual_start(self, coordinator: SonosPlayer) -> None:
+        """Catch a delayed source rebound before acknowledging a fresh start."""
+        from .security import SecurityError
+
+        deadline = time.monotonic() + VIRTUAL_START_CONFIRM_SECONDS
+        while True:
+            try:
+                await self._assert_plex_source(coordinator)
+            except SecurityError:
+                raise UPnPError(701, "Sonos switched away while starting Plex") from None
+            transport = await coordinator.get_transport_info()
+            if time.monotonic() >= deadline:
+                if transport.get("CurrentTransportState") not in {"PLAYING", "TRANSITIONING"}:
+                    raise UPnPError(701, "Sonos did not keep the Plex start active")
+                return
+            await asyncio.sleep(VIRTUAL_POLL_SECONDS)
+
+    async def _load_queue(self, coordinator: SonosPlayer, window: list[PlexTrack]) -> bool:
         """Queue mode: the speaker holds the tracks and moves between them."""
+        media = await coordinator.get_media_info()
+        source = media.get("CurrentURI", "")
+        virtual_handoff = source.startswith("x-sonos-vli:")
+        if virtual_handoff:
+            await self._settle_virtual_session(coordinator)
         # Plex supplies the order (including shuffled queues). An inherited
         # native shuffle/repeat mode can reorder additions and invalidate the
         # track-number/URI mapping at the first transition. Reset before edits.
         await coordinator.set_play_mode("NORMAL")
-        media = await coordinator.get_media_info()
-        source = media.get("CurrentURI", "")
-        if source.startswith("x-sonos-vli:"):
-            # Stop alone leaves a Spotify Connect lease alive. It can restore
-            # its virtual input after our queue has already started playing.
-            await coordinator.end_direct_control_session()
         if source and source != coordinator.queue_uri():
             transport = await coordinator.get_transport_info()
             if transport.get("CurrentTransportState") in {"PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"}:
@@ -474,12 +520,14 @@ class RoomPlayer:
             raise UPnPError(701, "Sonos did not switch to the Plex queue")
         await coordinator.seek("TRACK_NR", "1")
         self._loaded_uris = uris
+        return virtual_handoff
 
-    async def _load_direct(self, coordinator: SonosPlayer, window: list[PlexTrack]) -> None:
+    async def _load_direct(self, coordinator: SonosPlayer, window: list[PlexTrack]) -> bool:
         """Direct mode: one track on the transport, the next one staged."""
         media = await coordinator.get_media_info()
-        if media.get("CurrentURI", "").startswith("x-sonos-vli:"):
-            await coordinator.end_direct_control_session()
+        virtual_handoff = media.get("CurrentURI", "").startswith("x-sonos-vli:")
+        if virtual_handoff:
+            await self._settle_virtual_session(coordinator)
         uri, metadata = await self._track_uri(window[0])
         await coordinator.set_av_transport_uri(uri, metadata)
         self._loaded_uris = []
@@ -487,6 +535,7 @@ class RoomPlayer:
             next_uri, next_metadata = await self._track_uri(window[1])
             with contextlib.suppress(UPnPError, TimeoutError):
                 await coordinator.set_next_av_transport_uri(next_uri, next_metadata)
+        return virtual_handoff
 
     async def _track_uri(self, track: PlexTrack) -> tuple[str, str]:
         """The URL Sonos should fetch, and the metadata that makes it accept it."""

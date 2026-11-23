@@ -2,7 +2,7 @@
 
 Play a local Plex music library on a configured Sonos speaker from Plexamp.
 This fork of [Lewis Menzies' Caldera Sonos Bridge](https://github.com/meltface-80/Caldera-Sonos-Bridge)
-keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.14**.
+keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.15**.
 
 This is an experimental, independently maintained fork. It is not a Plex or Sonos
 product, and a passing package scan is not a guarantee of security. Existing Sonos
@@ -79,6 +79,13 @@ Sonos `EndDirectControlSession` released it and allowed sustained Plex playback.
 The call uses the same fresh topology/address guards as other mutations. A
 failed release aborts before replacing the native queue. Ordinary cached
 transport commands never end an unrelated session.
+
+Sonos can acknowledge that release before its cleanup is finished. Fresh
+virtual-input handoffs now require three continuous seconds without a virtual
+source before editing the queue (eight-second release limit), then observe the
+new source for 1.5 seconds after Play. A delayed switch away is reported as a
+failed start without trying to reclaim the other service. Ordinary Plex-to-Plex
+selections do not incur these waits.
 
 ## Configuration
 

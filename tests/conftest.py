@@ -86,7 +86,8 @@ class FakeSonos:
         self.transport_state = "STOPPED"
 
     def _EndDirectControlSession(self, args):
-        return {}
+        self.av_transport_uri = ""
+        self.transport_state = "STOPPED"
 
     def _Next(self, args):
         self.advance()
