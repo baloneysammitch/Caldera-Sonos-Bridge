@@ -26,6 +26,7 @@ from .companion import create_app as create_player_app
 from .config import BRIDGE_NAME, BRIDGE_VERSION, PLEX_PORTS, Config, SettingsStore
 from .discovery import TopologyManager
 from .gdm import GdmServer
+from .groups import GroupPlayback
 from .net import local_ip_towards
 from .player import RoomPlayer
 from .plexapi import PlexClient
@@ -127,6 +128,7 @@ class Bridge:
         self.bridge_ip = config.bridge_ip or local_ip_towards()
 
         self.players: dict[str, RoomPlayer] = {}
+        self.groups = GroupPlayback(config, self.players) if config.allow_group_playback else None
         self._sites: dict[str, web.AppRunner] = {}
         self._subs: dict[str, TimelineSubscribers] = {}
         self._published: dict[str, str] = {}
@@ -320,6 +322,7 @@ class Bridge:
             SoapClient(self._session, self.config.http_timeout, self.policy),
             self.plex,
             port,
+            groups=self.groups,
         )
         subscribers = TimelineSubscribers(self._session)
 

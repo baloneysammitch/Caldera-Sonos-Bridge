@@ -23,7 +23,7 @@ from pathlib import Path
 LOGGER = logging.getLogger(__name__)
 
 BRIDGE_NAME = os.environ.get("BRIDGE_NAME", "Caldera Sonos Bridge")
-BRIDGE_VERSION = "0.1.15"
+BRIDGE_VERSION = "0.1.16"
 
 # Stable namespace so a given Sonos player always maps to the same Plex machine
 # identifier, across restarts and reinstalls.  Plex clients remember a player by
@@ -159,6 +159,7 @@ class Config:
     allowed_origins: list[str] = field(default_factory=list)
     sonos_devices: dict[str, str] = field(default_factory=dict)
     require_standalone: bool = True
+    allow_group_playback: bool = False
 
     # Plex -----------------------------------------------------------------
     config_dir: str = DEFAULT_CONFIG_DIR
@@ -212,6 +213,7 @@ class Config:
             allowed_origins=_list("ALLOWED_ORIGINS"),
             sonos_devices=dict(item.split("=", 1) for item in _list("SONOS_DEVICES")),
             require_standalone=_bool("REQUIRE_STANDALONE", True),
+            allow_group_playback=_bool("ALLOW_GROUP_PLAYBACK", False),
             settings_port=_int("HTTP_PORT", DEFAULT_SETTINGS_PORT),
             player_port_base=_int("PLAYER_PORT_BASE", DEFAULT_PLAYER_PORT_BASE),
             gdm_port=_int("GDM_PORT", DEFAULT_GDM_PORT),

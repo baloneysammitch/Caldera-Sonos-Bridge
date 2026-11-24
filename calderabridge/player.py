@@ -25,6 +25,7 @@ from xml.sax.saxutils import quoteattr
 
 from . import didl
 from .config import Config
+from .groups import group_operation
 from .plexapi import PlayQueue, PlexClient, PlexServer, PlexTrack
 from .soap import UPnPError
 from .sonos import SonosPlayer, ZoneInfo
@@ -86,8 +87,12 @@ class RoomPlayer:
         soap_client,
         plex: PlexClient,
         port: int,
+        groups=None,
     ) -> None:
         self.config = config
+        self.groups = groups
+        self._source_group = None
+        self._group_selection_required = False
         self.zone = zone
         self.port = port
         self._topology = topology
@@ -183,6 +188,11 @@ class RoomPlayer:
         self.zone = zone
 
     async def _guard_speaker(self, url):
+        if self.groups is not None:
+            return await self.groups.guard(self, url)
+        if self.config.allow_group_playback:
+            from .security import SecurityError
+            raise SecurityError("Group playback manager is unavailable")
         await self.policy.check_group(self._topology, self.zone.uid)
         if self.policy.devices.get(self.zone.uid) != self.zone.ip:
             from .security import SecurityError
@@ -207,6 +217,8 @@ class RoomPlayer:
         that holds the queue - so every transport command has to go there, not
         to the room you picked.
         """
+        if self.groups is not None and (op := self.groups.operation()):
+            return SonosPlayer(op.scope.coordinator_ip, self._soap, op.scope.coordinator_uid)
         zone = self._topology.coordinator_for(self.zone.uid) if self._topology else None
         zone = zone or self.zone
         return SonosPlayer(zone.ip, self._soap, zone.uid, zone.name)
@@ -214,6 +226,7 @@ class RoomPlayer:
     # ------------------------------------------------------------------
     # Commands from Plex
     # ------------------------------------------------------------------
+    @group_operation
     async def play_media(
         self, params: dict[str, str], headers: dict[str, str] | None = None
     ) -> None:
@@ -291,6 +304,7 @@ class RoomPlayer:
             )
             await self._load_from(start, offset_ms)
 
+    @group_operation
     async def refresh_queue(self, params: dict[str, str]) -> None:
         """``/player/playback/refreshPlayQueue`` - the queue changed under us."""
         if not self.server.usable or not self.queue.id:
@@ -314,36 +328,42 @@ class RoomPlayer:
                     self._queue_offset = anchor
         self._wake()
 
+    @group_operation
     async def play(self) -> None:
         if await self._transport(lambda p: p.play()):
             self._mark_position(self.position_now_ms)
             self.state = STATE_PLAYING
             self._wake()
 
+    @group_operation
     async def pause(self) -> None:
         await self._transport(lambda p: p.pause())
         self._mark_position(self.position_now_ms)
         self.state = STATE_PAUSED
         self._wake()
 
+    @group_operation
     async def play_pause(self) -> None:
         if self.state == STATE_PLAYING:
             await self.pause()
         else:
             await self.play()
 
+    @group_operation
     async def stop(self) -> None:
         await self._transport(lambda p: p.stop())
         self.state = STATE_STOPPED
         self._mark_position(0)
         self._wake()
 
+    @group_operation
     async def skip_next(self) -> None:
         async with self._lock:
             await self._top_up()
         await self._transport(lambda p: p.next_track())
         self._wake()
 
+    @group_operation
     async def skip_previous(self) -> None:
         """Back a track - or back to the start of this one, as players do."""
         if self.position_now_ms > 5000:
@@ -352,6 +372,7 @@ class RoomPlayer:
         await self._transport(lambda p: p.previous_track())
         self._wake()
 
+    @group_operation
     async def skip_to(self, params: dict[str, str]) -> None:
         """``/player/playback/skipTo`` - jump to a named item in the queue."""
         item_id = params.get("playQueueItemID", "")
@@ -372,15 +393,18 @@ class RoomPlayer:
                 await self._load_from(index, 0)
         self._wake()
 
+    @group_operation
     async def seek_to(self, offset_ms: int) -> None:
         target = _hms(max(0, offset_ms) / 1000.0)
         await self._transport(lambda p: p.seek("REL_TIME", target))
         self._mark_position(offset_ms)
         self._wake()
 
+    @group_operation
     async def step(self, seconds: float) -> None:
         await self.seek_to(int(self.position_now_ms + seconds * 1000))
 
+    @group_operation
     async def set_volume(self, volume: int) -> None:
         """Scale Plex's 0-100 onto the room's own ceiling.
 
@@ -394,12 +418,14 @@ class RoomPlayer:
             self.volume = wanted
         self._wake()
 
+    @group_operation
     async def set_mute(self, muted: bool) -> None:
         with contextlib.suppress(UPnPError, TimeoutError):
             await self.player().set_mute(muted)
             self.muted = muted
         self._wake()
 
+    @group_operation
     async def set_parameters(self, params: dict[str, str]) -> None:
         if "volume" in params:
             with contextlib.suppress(ValueError):
@@ -419,6 +445,8 @@ class RoomPlayer:
         window = self.queue.tracks[index : index + QUEUE_WINDOW]
         if not window:
             return
+        if self.groups is not None:
+            self._source_group = self.groups.operation().scope
 
         try:
             if self.config.mode == "direct":
@@ -629,6 +657,7 @@ class RoomPlayer:
 
     def _release_plex(self) -> None:
         """Forget Plex identity without issuing a command to the native source."""
+        self._source_group = None
         self._loaded.clear()
         self._loaded_uris.clear()
         self._queue_offset = 0
@@ -671,6 +700,7 @@ class RoomPlayer:
     # ------------------------------------------------------------------
     # Reading state back
     # ------------------------------------------------------------------
+    @group_operation
     async def refresh(self) -> None:
         # Do not mistake our own queue replacement for an external takeover.
         async with self._lock:
@@ -774,7 +804,8 @@ class RoomPlayer:
             f'<Timeline type="{kind}" state="stopped" controllable={quoteattr(CONTROLLABLE)}/>'
             for kind in ("video", "photo")
         )
-        location = "fullScreenMusic" if self.state != STATE_STOPPED else "navigation"
+        owner = self.groups.view(self) if self.groups is not None else self
+        location = "fullScreenMusic" if owner and owner.state != STATE_STOPPED else "navigation"
         return (
             '<?xml version="1.0" encoding="utf-8"?>\n'
             f'<MediaContainer commandID={quoteattr(str(command))} location="{location}"'
@@ -783,20 +814,22 @@ class RoomPlayer:
         )
 
     def _music_timeline(self) -> str:
+        owner = (self.groups.view(self) if self.groups is not None else self)
+        playback = owner or self
         attrs: dict[str, object] = {
             "type": "music",
-            "state": self.state if self.current is not None else STATE_STOPPED,
+            "state": playback.state if owner is not None and playback.current is not None else STATE_STOPPED,
             "controllable": CONTROLLABLE,
             "volume": self.volume,
             "mute": "1" if self.muted else "0",
-            "shuffle": "1" if self.queue.shuffled else "0",
+            "shuffle": "1" if playback.queue.shuffled else "0",
             "repeat": "0",
         }
-        track = self.current
-        if track is not None and self.state != STATE_STOPPED:
+        track = playback.current if owner is not None else None
+        if track is not None and playback.state != STATE_STOPPED:
             attrs.update(
                 {
-                    "time": self.position_now_ms,
+                    "time": playback.position_now_ms,
                     "duration": track.duration_ms,
                     "key": track.key,
                     "ratingKey": track.rating_key,
@@ -804,22 +837,22 @@ class RoomPlayer:
                     "seekRange": f"0-{track.duration_ms}",
                 }
             )
-        if self.queue.id:
+        if owner is not None and playback.queue.id:
             attrs.update(
                 {
-                    "containerKey": f"/playQueues/{self.queue.id}",
-                    "playQueueID": self.queue.id,
-                    "playQueueVersion": self.queue.version,
-                    "playQueueItemCount": len(self.queue.tracks),
+                    "containerKey": f"/playQueues/{playback.queue.id}",
+                    "playQueueID": playback.queue.id,
+                    "playQueueVersion": playback.queue.version,
+                    "playQueueItemCount": len(playback.queue.tracks),
                 }
             )
-        if self.server.usable:
+        if owner is not None and playback.server.usable:
             attrs.update(
                 {
-                    "machineIdentifier": self.server.machine_identifier,
-                    "address": self.server.address,
-                    "port": self.server.port,
-                    "protocol": self.server.protocol,
+                    "machineIdentifier": playback.server.machine_identifier,
+                    "address": playback.server.address,
+                    "port": playback.server.port,
+                    "protocol": playback.server.protocol,
                     "providerIdentifier": "com.plexapp.plugins.library",
                 }
             )
@@ -829,7 +862,9 @@ class RoomPlayer:
     # ------------------------------------------------------------------
     def status(self) -> dict[str, object]:
         """What the settings page shows for this room."""
-        track = self.current
+        owner = (self.groups.view(self) if self.groups is not None else self)
+        playback = owner or self
+        track = playback.current if owner is not None else None
         return {
             "room": self.zone.name,
             "playerName": self.name,
@@ -844,7 +879,7 @@ class RoomPlayer:
                 if self.zone.is_coordinator
                 else getattr(self._topology.coordinator_for(self.zone.uid), "name", "")
             ),
-            "state": self.state,
+            "state": playback.state if owner is not None else STATE_STOPPED,
             "volume": self.volume,
             "mute": self.muted,
             "nowPlaying": (
@@ -852,14 +887,14 @@ class RoomPlayer:
                     "title": track.title,
                     "artist": track.artist,
                     "album": track.album,
-                    "positionMs": self.position_now_ms,
+                    "positionMs": playback.position_now_ms,
                     "durationMs": track.duration_ms,
                 }
-                if track and self.state != STATE_STOPPED
+                if track and playback.state != STATE_STOPPED
                 else None
             ),
             "publishedUri": self.published_uri,
-            "queueLength": len(self.queue.tracks),
-            "queueLoaded": len(self._loaded),
-            "lastError": self.last_error,
+            "queueLength": len(playback.queue.tracks) if owner is not None else 0,
+            "queueLoaded": len(playback._loaded) if owner is not None else 0,
+            "lastError": self.last_error or playback.last_error,
         }

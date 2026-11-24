@@ -2,7 +2,7 @@
 
 Play a local Plex music library on a configured Sonos speaker from Plexamp.
 This fork of [Lewis Menzies' Caldera Sonos Bridge](https://github.com/meltface-80/Caldera-Sonos-Bridge)
-keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.15**.
+keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.16**.
 
 This is an experimental, independently maintained fork. It is not a Plex or Sonos
 product, and a passing package scan is not a guarantee of security. Existing Sonos
@@ -86,6 +86,25 @@ source before editing the queue (eight-second release limit), then observe the
 new source for 1.5 seconds after Play. A delayed switch away is reported as a
 failed start without trying to reclaim the other service. Ordinary Plex-to-Plex
 selections do not incur these waits.
+
+## Approved native groups
+
+`ALLOW_GROUP_PLAYBACK=true` explicitly permits existing native groups only when
+**every visible member and the coordinator** has its configured UID/address.
+This administrator-only option defaults to false and cannot be set through the
+settings UI/JSON. Keep `REQUIRE_STANDALONE=true`; group support validates the
+whole group rather than disabling topology checks. Hidden native bonded partners
+and surrounds retain their existing treatment. No room is automatically regrouped.
+
+Either member's Plex player controls the coordinator's single queue/session.
+Grouped players mirror its track/progress, while volume/mute remain local to the
+selected room and retain the configured ceiling. Queue operations and state
+reconciliation are serialized; only the coordinator refills and reports progress.
+Every SOAP mutation rechecks fresh group membership, coordinator and addresses
+against the operation's immutable snapshot. A change aborts subsequent mutations.
+A changed group, or a group after a bridge restart, needs a fresh media selection;
+cached controls cannot silently resume a different group. Unrelated native audio
+is still protected by URI ownership checks and the virtual-session release wait.
 
 ## Configuration
 

@@ -8,7 +8,7 @@ import ipaddress
 import json
 import re
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -29,6 +29,17 @@ PLEX_PATH = re.compile(
 
 class SecurityError(ValueError):
     """A request is outside the configured trust boundary."""
+
+
+@dataclass(frozen=True)
+class GroupScope:
+    coordinator_uid: str
+    coordinator_ip: str
+    members: tuple[tuple[str, str], ...]
+    group_id: str
+
+    def address(self, uid):
+        return dict(self.members).get(uid)
 
 
 async def limited_text(response, limit=MAX_XML_BYTES):
@@ -204,6 +215,8 @@ class NetworkPolicy:
         return self.devices.get(zone.uid) == zone.ip
 
     async def check_group(self, topology, uid):
+        if self.config.allow_group_playback:
+            return await self.checked_group(topology, uid)
         if not self.config.require_standalone:
             return
         if topology is None:
@@ -217,6 +230,41 @@ class NetworkPolicy:
         for member in topology.all_zones():
             if member.uid != uid and member.playable and member.coordinator_uid == uid:
                 raise SecurityError("Selected speaker is grouped with another room")
+
+    async def checked_group(self, topology, uid):
+        if topology is None:
+            raise SecurityError("Fresh Sonos topology is unavailable")
+        await topology.refresh()
+        if not topology.last_refresh_ok or time.monotonic() - topology.last_refresh > 2:
+            raise SecurityError("Fresh Sonos topology is unavailable")
+        return self.group_snapshot(topology, uid)
+
+    def group_snapshot(self, topology, uid):
+        """Validate every visible room, including rooms excluded from discovery UI."""
+        zone = topology.zone(uid)
+        if zone is None or not zone.playable or not self.zone_allowed(zone):
+            raise SecurityError("Selected room identity/address is not approved")
+        coordinator_uid = zone.coordinator_uid or zone.uid
+        coordinator = topology.zone(coordinator_uid)
+        if (coordinator is None or not coordinator.playable or not coordinator.is_coordinator
+                or not self.zone_allowed(coordinator)):
+            raise SecurityError("Group coordinator identity/address is not approved")
+        members = []
+        for member in topology.all_zones():
+            if not member.playable or (member.coordinator_uid or member.uid) != coordinator_uid:
+                continue
+            if not self.zone_allowed(member):
+                raise SecurityError("Group contains a room not approved for this bridge")
+            if coordinator.group_id and member.group_id != coordinator.group_id:
+                raise SecurityError("Group topology is inconsistent")
+            members.append((member.uid, member.ip))
+        if (uid not in dict(members) or coordinator_uid not in dict(members)
+                or len(dict(members)) != len(members)
+                or len({ip for _, ip in members}) != len(members)):
+            raise SecurityError("Group topology is incomplete or inconsistent")
+        if len(members) > 1 and not self.config.allow_group_playback:
+            raise SecurityError("Selected speaker is grouped with another room")
+        return GroupScope(coordinator_uid, coordinator.ip, tuple(sorted(members)), coordinator.group_id)
 
     async def verify_server(self, session):
         from defusedxml import ElementTree as DET
