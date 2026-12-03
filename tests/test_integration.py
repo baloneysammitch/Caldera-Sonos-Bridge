@@ -517,3 +517,79 @@ async def test_unreachable_room_makes_health_unavailable(bridge, monkeypatch):
             result = await response.json()
     assert not result["healthy"]
     assert sum(not room["ready"] for room in result["rooms"]) == 1
+
+
+@pytest.mark.parametrize("all_rooms", [False, True])
+async def test_liveness_survives_missing_speakers(bridge, household, all_rooms):
+    if all_rooms:
+        bridge.players.clear()
+    else:
+        bridge.players.pop(next(iter(bridge.players)))
+    household.player.calls.clear()
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"http://127.0.0.1:{SETTINGS_PORT}/livez") as response:
+            assert response.status == 200
+            result = await response.json()
+        assert (await session.get(f"http://127.0.0.1:{SETTINGS_PORT}/healthz")).status == 503
+    assert result["healthy"]
+    assert all(result["workers"].values())
+    assert all(action == "GetTransportInfo" for action, _ in household.player.calls)
+
+
+async def test_liveness_never_contacts_unreachable_speakers(bridge, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    probe = AsyncMock(side_effect=TimeoutError)
+    for player in bridge.players.values():
+        monkeypatch.setattr(player, "player", lambda: SimpleNamespace(get_transport_info=probe))
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"http://127.0.0.1:{SETTINGS_PORT}/livez") as response:
+            assert response.status == 200
+            assert (await response.json())["healthy"]
+        probe.assert_not_awaited()
+        assert (await session.get(f"http://127.0.0.1:{SETTINGS_PORT}/healthz")).status == 503
+    assert probe.await_count == 2
+
+
+@pytest.mark.parametrize("fault", ["cancelled", "finished", "failed", "missing"])
+async def test_liveness_detects_worker_loss(bridge, fault):
+    original = bridge._tasks.pop()
+    original.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await original
+    replacement = None
+    if fault == "cancelled":
+        replacement = original
+    elif fault != "missing":
+        async def end_worker():
+            if fault == "failed":
+                raise RuntimeError("simulated worker failure")
+        replacement = asyncio.create_task(end_worker(), name=original.get_name())
+        try:
+            await replacement
+        except RuntimeError:
+            pass
+    if replacement is not None:
+        bridge._tasks.append(replacement)
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"http://127.0.0.1:{SETTINGS_PORT}/livez") as response:
+                assert response.status == 503
+                assert not (await response.json())["healthy"]
+    finally:
+        if replacement is not None:
+            bridge._tasks.remove(replacement)
+
+
+async def test_liveness_detects_shutdown(bridge):
+    bridge.exit_requested.set()
+    assert not bridge.liveness()["healthy"]
+    bridge.exit_requested.clear()
+    await bridge.stop()
+    assert not bridge.liveness()["healthy"]
+
+
+def test_liveness_before_start(tmp_path):
+    bridge = Bridge(Config(config_dir=str(tmp_path), bridge_ip="127.0.0.1"))
+    assert not bridge.liveness()["healthy"]

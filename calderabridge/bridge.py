@@ -148,6 +148,7 @@ class Bridge:
         self._gdm: GdmServer | None = None
         self._topology: TopologyManager | None = None
         self._tasks: list[asyncio.Task] = []
+        self._running = False
         self._link: dict[str, object] = {}
         self._link_task: asyncio.Task | None = None
         self.updater: Updater | None = None
@@ -225,6 +226,8 @@ class Bridge:
             asyncio.create_task(self._update_loop(), name="updates"),
         ]
 
+        self._running = True
+
         if not self.players:
             LOGGER.warning(
                 "No Sonos rooms found yet - discovery continues in the background. "
@@ -263,6 +266,7 @@ class Bridge:
         self._gdm = gdm
 
     async def stop(self) -> None:
+        self._running = False
         for task in self._tasks:
             task.cancel()
         for task in self._tasks:
@@ -675,6 +679,25 @@ class Bridge:
         LOGGER.info("Plex account unlinked")
 
     # ------------------------------------------------------------------
+    def liveness(self) -> dict:
+        """Process/worker health, independent of powered-on speakers or Plex.
+
+        No network probes: an unavailable household must not make the bridge
+        itself appear down. A terminated worker still needs operator attention.
+        """
+        workers = {task.get_name(): not task.done() for task in self._tasks}
+        expected = {"discovery", "topology", "state", "publish", "updates"}
+        healthy = (
+            self._running
+            and not self.exit_requested.is_set()
+            and self._session is not None
+            and not self._session.closed
+            and self._settings_runner is not None
+            and set(workers) == expected
+            and all(workers.values())
+        )
+        return {"healthy": healthy, "workers": workers}
+
     async def health(self) -> dict[str, object]:
         """Read every configured room's transport without changing playback."""
         async def probe(uid):

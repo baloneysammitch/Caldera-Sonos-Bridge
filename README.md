@@ -2,7 +2,7 @@
 
 Play a local Plex music library on a configured Sonos speaker from Plexamp.
 This fork of [Lewis Menzies' Caldera Sonos Bridge](https://github.com/meltface-80/Caldera-Sonos-Bridge)
-keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.16**.
+keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.17**.
 
 This is an experimental, independently maintained fork. It is not a Plex or Sonos
 product, and a passing package scan is not a guarantee of security. Existing Sonos
@@ -208,3 +208,15 @@ the last observed state; paused volume/mute changes wake waiting timeline polls.
 These paths have synthetic speaker/controller regression coverage. They do not
 establish that every Plexamp client or external-source/restart scenario stays in
 sync; full Plex queue context remains process-local.
+
+### Uptime and speaker readiness
+
+Use `GET /livez` for bridge uptime. It checks the running lifecycle, HTTP
+session and five background workers without contacting Sonos or Plex. A missing
+or powered-off speaker, even the entire household, does not fail this check.
+A stopped worker or shutting-down bridge returns HTTP 503.
+
+`GET /healthz` retains strict speaker readiness: it probes every configured
+room with read-only requests and returns HTTP 503 when any room is missing or
+unreachable. Its `rooms` array identifies the affected room. Keep this diagnostic
+separate from the bridge uptime alert; it does not restart or control speakers.

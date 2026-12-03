@@ -17,5 +17,5 @@ RUN useradd --system --uid 10001 --no-create-home bridge \
     && mkdir -p /config && chown 10001:10001 /config
 USER 10001:10001
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://'+os.environ['SETTINGS_BIND']+':'+os.environ['HTTP_PORT']+'/status.json',timeout=8).read()"
+    CMD python -c "import os,urllib.request; urllib.request.urlopen('http://'+os.environ['SETTINGS_BIND']+':'+os.environ['HTTP_PORT']+'/livez',timeout=8).read()"
 ENTRYPOINT ["python", "-m", "calderabridge"]
