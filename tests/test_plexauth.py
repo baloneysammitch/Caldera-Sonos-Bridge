@@ -26,6 +26,12 @@ class FakePlexTv:
         self.pin_query = ""
         self.deleted: list[str] = []
         self.publish_ok = True
+        self.directory_visible = True
+        self.directory_uri = None
+        self.directory_client_id = None
+        self.directory_provides = "player"
+        self.directory_status = 200
+        self.connection_uri = ""
         self.port = 0
         self._server: TestServer | None = None
 
@@ -72,9 +78,14 @@ class FakePlexTv:
 
     async def _resources(self, request):
         client_id = request.headers.get("X-Plex-Client-Identifier", "")
+        if self.directory_status != 200:
+            return web.json_response({}, status=self.directory_status)
+        room = {"clientIdentifier": self.directory_client_id or client_id,
+                "id": "dev-1", "provides": self.directory_provides,
+                "connections": [{"uri": self.directory_uri or self.connection_uri}]}
         return web.json_response(
             [
-                {"clientIdentifier": client_id, "id": "dev-1", "provides": "player"},
+                *([room] if self.directory_visible else []),
                 {"clientIdentifier": "other", "id": "dev-2", "provides": "server",
                  "name": "Study PMS", "product": "Plex Media Server", "owned": True},
             ]
@@ -100,6 +111,7 @@ class FakePlexTv:
     async def _publish(self, request):
         if not self.publish_ok:
             return web.Response(status=422, text="nope")
+        self.connection_uri = request.query.get("Connection[][uri]", "")
         self.devices[request.match_info["id"]] = request.query_string
         return web.Response(text="<MediaContainer/>")
 
@@ -351,16 +363,17 @@ async def test_publishing_uses_the_id_from_the_registration(account, plex_tv):
     assert "32601" in plex_tv.devices["dev-1"]
 
 
-async def test_a_registration_that_cannot_be_given_an_address_is_removed(
+async def test_a_failed_connection_update_preserves_saved_authorization(
     account, plex_tv
 ):
     account.identity.token = "tok-999"
     plex_tv.publish_ok = False
 
     assert not await account.publish("room-1", "Kitchen", "http://192.168.1.2:32601")
-    # Left standing, the account's addressless record masks the copy of the room
-    # a controller found on the network by itself.
-    assert plex_tv.deleted == ["dev-1"]
+    # A failed update must not revoke the user's linked device credential.
+    assert plex_tv.deleted == []
+    assert account.identity.token == "tok-999"
+    assert "room-1" not in account._published
 
 
 async def test_unlinking_takes_the_rooms_off_the_account(account, plex_tv):
@@ -370,3 +383,50 @@ async def test_unlinking_takes_the_rooms_off_the_account(account, plex_tv):
 
     assert await account.remove_all() == 2
     assert plex_tv.deleted == ["dev-1", "dev-1"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong-client", "wrong-uri", "not-player", "unavailable"])
+async def test_http_success_without_controller_discovery_is_not_published(account, plex_tv, fault):
+    account.identity.token = "tok-999"
+    if fault == "missing":
+        plex_tv.directory_visible = False
+    elif fault == "wrong-client":
+        plex_tv.directory_client_id = "unrelated-player"
+    elif fault == "wrong-uri":
+        plex_tv.directory_uri = "http://192.168.1.99:32601"
+    elif fault == "not-player":
+        plex_tv.directory_provides = "server"
+    else:
+        plex_tv.directory_status = 503
+    assert not await account.publish("room-1", "Kitchen", "http://192.168.1.2:32601")
+    assert "room-1" not in account._published
+    assert plex_tv.deleted == []
+    assert account.identity.token == "tok-999"
+
+
+async def test_forced_publication_detects_directory_loss_and_recovers(account, plex_tv):
+    account.identity.token = "tok-999"
+    uri = "http://192.168.1.2:32601"
+    assert await account.publish("room-1", "Kitchen", uri)
+    plex_tv.directory_visible = False
+    assert not await account.publish("room-1", "Kitchen", uri, force=True)
+    assert "room-1" not in account._published
+    assert plex_tv.deleted == []
+    plex_tv.directory_visible = True
+    assert await account.publish("room-1", "Kitchen", uri, force=True)
+    assert plex_tv.registered.count("room-1") == 3
+
+
+async def test_transient_publication_error_does_not_delete_a_linked_device(account, plex_tv, monkeypatch):
+    account.identity.token = "tok-999"
+    request = account._request
+
+    async def temporary_failure(method, url, **kwargs):
+        if method == "PUT":
+            raise PlexAuthError("Temporary connection failure")
+        return await request(method, url, **kwargs)
+
+    monkeypatch.setattr(account, "_request", temporary_failure)
+    assert not await account.publish("room-1", "Kitchen", "http://192.168.1.2:32601")
+    assert plex_tv.deleted == []
+    assert account.identity.token == "tok-999"

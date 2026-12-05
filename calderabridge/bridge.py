@@ -450,7 +450,7 @@ class Bridge:
             await asyncio.sleep(PUBLISH_INTERVAL)
             for player in self._room_list():
                 with contextlib.suppress(Exception):
-                    await self._publish_room(player)
+                    await self._publish_room(player, force=True)
 
     async def _tidy_superseded(self) -> None:
         """Clear away the container this one replaced, if it did.
@@ -540,15 +540,16 @@ class Bridge:
         LOGGER.info("Standing down so the new container can take over")
         await self.stop()
 
-    async def _publish_room(self, player: RoomPlayer) -> None:
+    async def _publish_room(self, player: RoomPlayer, *, force: bool = False) -> None:
         account = self._account_for_room(player.zone.uid)
         if not account or not account.identity.linked:
             return
         uri = f"http://{self.bridge_ip}:{player.port}"
-        if await account.publish(player.machine_identifier, player.name, uri):
+        if await account.publish(player.machine_identifier, player.name, uri, force=force):
             self._published[player.zone.uid] = uri
             player.published_uri = uri
         else:
+            self._published.pop(player.zone.uid, None)
             player.published_uri = ""
 
     def _account_for_room(self, uid: str) -> PlexAccount | None:

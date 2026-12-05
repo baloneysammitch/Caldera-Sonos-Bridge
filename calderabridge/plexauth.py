@@ -293,33 +293,23 @@ class PlexAccount:
         return status == 200
 
     # -- publishing rooms ----------------------------------------------
-    async def publish(self, client_id: str, name: str, uri: str) -> bool:
-        """Register one room as a player on the account, reachable at *uri*.
+    async def publish(self, client_id: str, name: str, uri: str, *, force: bool = False) -> bool:
+        """Publish a room only after the controller directory confirms its address.
 
-        Called on every address change and periodically thereafter.  Phones find
-        rooms only through this; desktops manage without it, so a failure here
-        is logged and the bridge carries on rather than refusing to start.
+        Periodic callers force a fresh check: an accepted device update does not
+        guarantee that Plexamp can discover the player. Failed updates retain
+        the existing authorization; revoking it requires explicit unlinking.
         """
         if not self.identity.linked:
             return False
-        if self._published.get(client_id) == uri:
+        if not force and self._published.get(client_id) == uri:
             return True
+        self._published.pop(client_id, None)
 
-        # Registering the room and giving it an address are two calls, and a
-        # room registered without one is worse than no room at all: a
-        # controller merges the account's record with what it found on the
-        # network, prefers the account's, and then has nowhere to send
-        # anything.  So a half-finished registration is undone rather than
-        # left standing.
-        device_id = None
         try:
             status, body = await self._request(
                 "GET", f"{PLEX_TV}/devices.xml", client_id=client_id, name=name
             )
-            # The numeric id comes back with the registration itself.  Reading
-            # it from the account's resource list instead does not work: that
-            # list is keyed by client identifier and need not carry the id at
-            # all, which left the address unattached.
             if status != 200:
                 raise PlexAuthError(f"Device lookup failed (HTTP {status})")
             device_id = device_id_from_xml(body, client_id)
@@ -327,11 +317,10 @@ class PlexAccount:
                 device_id = await self._device_id(client_id, name)
             if device_id is None:
                 LOGGER.warning(
-                    "plex.tv registered %s but did not say under which id, so it "
-                    "has no address. Plexamp on a phone will not reach it.",
-                    name,
+                    "plex.tv has no device record for %s; account linking needs review", name
                 )
                 return False
+            self._device_ids[client_id] = device_id
 
             status, _ = await self._request(
                 "PUT",
@@ -339,25 +328,41 @@ class PlexAccount:
                 client_id=client_id,
                 name=name,
             )
-        except PlexAuthError as exc:
-            LOGGER.warning("Could not publish %s to plex.tv: %s", name, exc)
-            if device_id is not None:
-                await self.remove_device(device_id)
-            return False
+            if status not in (200, 201, 204):
+                LOGGER.warning(
+                    "plex.tv refused the address for %s (HTTP %s); authorization retained",
+                    name, status,
+                )
+                return False
 
-        if status not in (200, 201, 204):
-            LOGGER.warning(
-                "plex.tv would not take the address for %s (HTTP %s); removing the "
-                "registration so it cannot mask the copy found on your network",
-                name,
-                status,
+            status, resources = await self._request(
+                "GET", f"{PLEX_TV}/api/v2/resources?includeHttps=1&includeRelay=0",
+                client_id=client_id, name=name,
             )
-            await self.remove_device(device_id)
+            visible = status == 200 and isinstance(resources, list) and any(
+                isinstance(device, dict)
+                and device.get("clientIdentifier") == client_id
+                and isinstance(device.get("provides"), str)
+                and "player" in device["provides"].split(",")
+                and isinstance(device.get("connections"), list)
+                and any(
+                    isinstance(connection, dict) and connection.get("uri") == uri
+                    for connection in device["connections"]
+                )
+                for device in resources
+            )
+            if not visible:
+                LOGGER.warning(
+                    "plex.tv accepted %s's address but its player/connection is missing "
+                    "from the controller directory; authorization retained for retry", name,
+                )
+                return False
+        except PlexAuthError as exc:
+            LOGGER.warning("Could not publish %s to plex.tv: %s; authorization retained", name, exc)
             return False
 
         self._published[client_id] = uri
-        self._device_ids[client_id] = device_id
-        LOGGER.info("Published %s to plex.tv at %s", name, uri)
+        LOGGER.info("Verified %s in plex.tv's controller directory at %s", name, uri)
         return True
 
     async def _device_id(self, client_id: str, name: str) -> str | None:

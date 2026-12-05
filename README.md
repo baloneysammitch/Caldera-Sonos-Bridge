@@ -2,7 +2,7 @@
 
 Play a local Plex music library on a configured Sonos speaker from Plexamp.
 This fork of [Lewis Menzies' Caldera Sonos Bridge](https://github.com/meltface-80/Caldera-Sonos-Bridge)
-keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.17**.
+keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.18**.
 
 This is an experimental, independently maintained fork. It is not a Plex or Sonos
 product, and a passing package scan is not a guarantee of security. Existing Sonos
@@ -220,3 +220,20 @@ A stopped worker or shutting-down bridge returns HTTP 503.
 room with read-only requests and returns HTTP 503 when any room is missing or
 unreachable. Its `rooms` array identifies the affected room. Keep this diagnostic
 separate from the bridge uptime alert; it does not restart or control speakers.
+
+### Account discovery verification
+
+A room is marked published only when Plex's controller resource directory lists
+its exact player identity and LAN connection. An HTTP 200 device update alone
+is insufficient. The existing 15-minute publication loop refreshes and verifies
+entries even when their addresses have not changed. Missing/stale directory
+entries clear the room's published indicator and log a warning; they do not
+change `/livez` or `/healthz`. Failed cloud updates retain saved authorizations
+and device records for retry. Only explicit unlinking revokes a registration.
+
+An already-authorized device can exist in Plex's device list while being absent
+from its controller directory. Recreating four affected registrations repaired
+a real household on December 5 while retaining room identifiers/ports. The
+backend cause was not established; changing the speaker model, PIN form or
+connection encoding was not demonstrated necessary. Keep existing credentials
+private and verify directory visibility before declaring linking successful.
