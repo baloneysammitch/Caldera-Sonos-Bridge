@@ -339,8 +339,10 @@ class Bridge:
         self._subs[zone.uid] = subscribers
         LOGGER.info("Publishing %s as a Plex player on port %d", player.name, player.port)
 
-        with contextlib.suppress(Exception):
-            await player.refresh()
+        # A topology refresh can call this while a group operation holds its
+        # lock, before its approved scope exists. Re-entering player.refresh()
+        # here would wait on that same lock forever. The state worker performs
+        # the initial reconciliation after this lifecycle callback returns.
         await self._publish_room(player)
 
     #: How many ports to try before giving up on a room.  A handful of

@@ -2,7 +2,7 @@
 
 Play a local Plex music library on a configured Sonos speaker from Plexamp.
 This fork of [Lewis Menzies' Caldera Sonos Bridge](https://github.com/meltface-80/Caldera-Sonos-Bridge)
-keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.18**.
+keeps its GPL-3.0-or-later license and stable player identities. Fork version: **0.1.19**.
 
 This is an experimental, independently maintained fork. It is not a Plex or Sonos
 product, and a passing package scan is not a guarantee of security. Existing Sonos
@@ -105,6 +105,13 @@ against the operation's immutable snapshot. A change aborts subsequent mutations
 A changed group, or a group after a bridge restart, needs a fresh media selection;
 cached controls cannot silently resume a different group. Unrelated native audio
 is still protected by URI ownership checks and the virtual-session release wait.
+
+
+Speaker reappearance is handled without entering playback reconciliation from
+inside a topology callback. The regular state worker reads the newly added room
+on its next pass. This avoids recursively acquiring the group-operation lock,
+which previously left the settings page reachable while every room's playback
+commands waited indefinitely. Fresh topology checks still guard every mutation.
 
 ## Configuration
 

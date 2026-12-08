@@ -593,3 +593,38 @@ async def test_liveness_detects_shutdown(bridge):
 def test_liveness_before_start(tmp_path):
     bridge = Bridge(Config(config_dir=str(tmp_path), bridge_ip="127.0.0.1"))
     assert not bridge.liveness()["healthy"]
+
+
+@pytest.mark.parametrize('operation', ['refresh', 'play_media'])
+async def test_room_return_during_group_check_does_not_deadlock(bridge, household, fake_plex, operation):
+    """Topology callbacks must not reacquire the active group-operation lock."""
+    from calderabridge.groups import GroupPlayback
+
+    bridge.config.allow_group_playback = True
+    bridge.groups = GroupPlayback(bridge.config, bridge.players)
+    for player in bridge.players.values():
+        player.groups = bridge.groups
+    kitchen = bridge.players['RINCON_AAA01400']
+    returning = 'RINCON_CCC01400'
+    port = bridge.players[returning].port
+    await bridge._on_zones_changed([], [returning])
+    bridge._topology.zones.pop(returning)
+    before = len(household.player.calls)
+
+    async with asyncio.timeout(1):
+        if operation == 'refresh':
+            await kitchen.refresh()
+        else:
+            await kitchen.play_media(play_params(fake_plex))
+    assert returning in bridge.players
+    assert bridge.players[returning].port == port
+    assert bridge.players[returning].groups is bridge.groups
+    assert not bridge.groups.lock.locked()
+    if operation == 'refresh':
+        assert all(action.startswith(('Get', 'Browse'))
+                   for action, _ in household.player.calls[before:])
+    # Commands and state reads in another room still complete afterward.
+    async with asyncio.timeout(1):
+        await bridge.players[returning].refresh()
+        await kitchen.play_media(play_params(fake_plex))
+    assert kitchen.state == 'playing'
